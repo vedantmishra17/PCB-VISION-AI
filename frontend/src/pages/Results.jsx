@@ -6,7 +6,7 @@ import React, { useState, useRef, useEffect } from "react";
 import {
   CheckCircle2, XCircle, FileJson, Download,
   Eye, EyeOff, ZoomIn, X, Wrench, AlertTriangle, Clock,
-  Gauge, IndianRupee,
+  Gauge, IndianRupee, Layers,
 } from "lucide-react";
 import { GlassCard, SeverityPill } from "../components/Primitives";
 

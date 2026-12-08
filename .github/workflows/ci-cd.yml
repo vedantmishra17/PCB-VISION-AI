@@ -78,7 +78,8 @@ jobs:
   deploy:
     name: Deploy to Cloud Run
     needs: [backend-tests, frontend-build]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # Skipped (not failed) until deploy/setup-cicd.sh has set the GitHub variables.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.GCP_WIF_PROVIDER != ''
     runs-on: ubuntu-latest
     environment: production
     permissions:
