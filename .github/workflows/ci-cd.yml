@@ -1,0 +1,154 @@
+name: CI/CD - Test, Build & Deploy to Cloud Run
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# One deploy at a time; a newer push to main supersedes a queued one.
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Set these as GitHub repository *variables* (Settings → Secrets and variables → Actions → Variables).
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+  SERVICE: ${{ vars.CLOUD_RUN_SERVICE || 'pcb-vision-ai' }}
+  AR_REPO: ${{ vars.GCP_AR_REPO || 'pcb-vision-ai' }}
+  HISTORY_BUCKET: ${{ vars.GCS_HISTORY_BUCKET || format('{0}-history', vars.GCP_PROJECT_ID) }}
+  RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }} # optional; empty = Cloud Run default service account
+
+jobs:
+  # ── CI: backend ──────────────────────────────────────────────────────────────
+  backend-tests:
+    name: Backend lint & tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies (CPU-only torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r backend/requirements.txt
+          pip install pytest ruff
+
+      - name: Ruff
+        run: ruff check backend --exit-zero
+
+      - name: PyTest
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: pytest -q tests
+
+  # ── CI: frontend ─────────────────────────────────────────────────────────────
+  frontend-build:
+    name: Frontend lint & build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci --no-audit --no-fund
+      - name: Lint (advisory, like Ruff above)
+        run: npm run lint
+        continue-on-error: true
+      - run: npm run build
+        env:
+          VITE_API_URL: /api/v1
+
+  # ── CD: build image, push to Artifact Registry, deploy to Cloud Run ─────────
+  deploy:
+    name: Deploy to Cloud Run
+    needs: [backend-tests, frontend-build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write # required for Workload Identity Federation (keyless auth)
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build & push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.AR_REPO }}/${{ env.SERVICE }}:${{ github.sha }}
+            ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.AR_REPO }}/${{ env.SERVICE }}:latest
+          # Layer cache in GitHub (free) so torch isn't reinstalled on every deploy.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to Cloud Run
+        run: |
+          IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE}:${GITHUB_SHA}"
+
+          if gcloud run services describe "$SERVICE" --region "$REGION" --format="value(name)" >/dev/null 2>&1; then
+            echo "Service exists → updating image only (all other settings are kept)."
+            gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" --quiet
+          else
+            echo "First deploy → creating service with full low-cost configuration."
+            gcloud run deploy "$SERVICE" \
+              --image "$IMAGE" \
+              --region "$REGION" \
+              ${RUNTIME_SA:+--service-account=$RUNTIME_SA} \
+              --allow-unauthenticated \
+              --port 8080 \
+              --cpu 1 \
+              --memory 2Gi \
+              --cpu-boost \
+              --cpu-throttling \
+              --min-instances 0 \
+              --max-instances 1 \
+              --concurrency 4 \
+              --timeout 120 \
+              --execution-environment gen2 \
+              --add-volume name=history,type=cloud-storage,bucket="$HISTORY_BUCKET" \
+              --add-volume-mount volume=history,mount-path=/data \
+              --set-env-vars HISTORY_DIR=/data \
+              --quiet
+          fi
+
+      - name: Smoke test deployed service
+        run: |
+          URL=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')
+          echo "Service URL: $URL"
+          echo "### Deployed: $URL" >> "$GITHUB_STEP_SUMMARY"
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS "$URL/api/v1/inspection/health"; then echo; exit 0; fi
+            echo "Health check attempt $i failed, retrying in 10s..."; sleep 10
+          done
+          exit 1

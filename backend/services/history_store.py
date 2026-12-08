@@ -9,8 +9,13 @@ import threading
 from datetime import datetime, timezone
 from typing import List, Dict, Any
 
-# Absolute path to history JSON file
-_DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
+# Absolute path to history JSON file.
+# HISTORY_DIR lets deployments point this at persistent storage
+# (on Cloud Run: a Cloud Storage bucket mounted as a volume).
+_DATA_DIR = os.getenv(
+    "HISTORY_DIR",
+    os.path.join(os.path.dirname(os.path.dirname(__file__)), "data"),
+)
 _HISTORY_FILE = os.path.join(_DATA_DIR, "history.json")
 
 # Maximum records to keep in the file

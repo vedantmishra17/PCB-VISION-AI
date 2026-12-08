@@ -1,0 +1,14 @@
+# Files NOT uploaded by `gcloud builds submit` (keeps uploads small and fast).
+.gcloudignore
+.git
+.gitignore
+.github
+#!include:.gitignore
+model-development/
+launcher/
+scratch/
+tests/
+mutants/
+frontend/node_modules/
+frontend/dist/
+backend/data/
